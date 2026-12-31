@@ -46,7 +46,56 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 load_dotenv(ROOT / ".env", override=True)
 
-from src.xpu.xpu_vector_store import XpuVectorStore, text_to_embedding  # noqa: E402
+from src.xpu.xpu_adapter import XpuAtom, XpuEntry  # noqa: E402
+from src.xpu.xpu_vector_store import XpuVectorStore, build_xpu_text, text_to_embedding  # noqa: E402
+
+
+ZERO_TELEMETRY = {"hits": 0, "successes": 0, "failures": 0}
+_OS_EXPANSIONS = ("macos", "windows")
+_TOOL_NOISE = ("conda", "poetry", "pdm", "hatch", "uv", "mamba")
+
+
+def _as_list(value) -> list:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    return list(value)
+
+
+def _expand_labels(labels: list[str], choices: tuple[str, ...]) -> list[str]:
+    available = [name for name in choices if name not in labels]
+    if available:
+        labels = [*labels, random.choice(available)]
+    return list(dict.fromkeys(labels))
+
+
+def _zero_telemetry() -> dict:
+    return dict(ZERO_TELEMETRY)
+
+
+def _entry_from_dict(raw: dict) -> XpuEntry:
+    """Adapt a noise-row dict to the same object build_xpu_text embeds."""
+    atoms = [
+        XpuAtom(name=atom.get("name", ""), args=atom.get("args") or {})
+        for atom in (raw.get("atoms") or [])
+        if isinstance(atom, dict)
+    ]
+    advice = raw.get("advice_nl") or []
+    if isinstance(advice, str):
+        advice = [advice]
+    return XpuEntry(
+        id=str(raw.get("id") or ""),
+        signals=raw.get("signals") or {},
+        advice_nl=list(advice),
+        atoms=atoms,
+        telemetry=raw.get("telemetry") or _zero_telemetry(),
+    )
+
+
+def embedding_text(raw: dict) -> str:
+    """Build the embedding input using the same fields as the clean import."""
+    return build_xpu_text(_entry_from_dict(raw))
 
 
 # ---------------------------------------------------------------------------
@@ -54,11 +103,9 @@ from src.xpu.xpu_vector_store import XpuVectorStore, text_to_embedding  # noqa: 
 # ---------------------------------------------------------------------------
 
 def gen_context_perturbations(entry: dict, n: int = 2) -> list[dict]:
-    """Strategy 1: clone an entry and perturb its applicability (python / os / tools)."""
+    """Rewrite the Python version and extend OS and tool labels when possible."""
     variants = []
     py_versions = ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13"]
-    os_options = [["linux"], ["linux", "macos"], ["linux", "windows"]]
-    tool_noise = ["conda", "poetry", "pdm", "hatch", "uv", "mamba"]
 
     for _ in range(n):
         v = copy.deepcopy(entry)
@@ -66,11 +113,10 @@ def gen_context_perturbations(entry: dict, n: int = 2) -> list[dict]:
         ctx = signals.setdefault("applicability", {})
         if isinstance(ctx, dict):
             ctx["python"] = [random.choice(py_versions)]
-            ctx["os"] = random.choice(os_options)
-            existing_tools = ctx.get("tools") or []
-            ctx["tools"] = existing_tools + [random.choice(tool_noise)]
+            ctx["os"] = _expand_labels(_as_list(ctx.get("os")) or ["linux"], _OS_EXPANSIONS)
+            ctx["tools"] = _expand_labels(_as_list(ctx.get("tools")), _TOOL_NOISE)
         v["id"] = f"noise_ctx_{int(time.time())}_{os.urandom(3).hex()}"
-        v["telemetry"] = {"hits": 0}
+        v["telemetry"] = _zero_telemetry()
         variants.append(v)
     return variants
 
@@ -89,7 +135,7 @@ def gen_cross_graft(entries: list[dict], n: int = 100) -> list[dict]:
             "signals": signals_b,
             "advice_nl": copy.deepcopy(c["advice_nl"]),
             "atoms": copy.deepcopy(random.sample(atoms, random.randint(min(1, len(atoms)), len(atoms)))),
-            "telemetry": {"hits": 0},
+            "telemetry": _zero_telemetry(),
         }
         variants.append(v)
         time.sleep(0.001)  # avoid id collisions
@@ -141,7 +187,7 @@ def gen_vague_entries(entries: list[dict], n: int = 100) -> list[dict]:
         v["advice_nl"] = random.choice(vague_advice)
         v["signals"]["keywords"] = random.choice(vague_signals_kw)
         v["atoms"] = []  # vague advice carries no concrete action
-        v["telemetry"] = {"hits": 0}
+        v["telemetry"] = _zero_telemetry()
         variants.append(v)
         time.sleep(0.001)
     return variants
@@ -166,7 +212,7 @@ def gen_action_perturbations(entries: list[dict], n: int = 100) -> list[dict]:
         else:
             atoms[i] = copy.deepcopy(random.choice(donors))
         v["id"] = f"noise_action_{int(time.time())}_{os.urandom(3).hex()}"
-        v["telemetry"] = {"hits": 0}
+        v["telemetry"] = _zero_telemetry()
         variants.append(v)
         time.sleep(0.001)
     return variants
@@ -222,15 +268,7 @@ def compute_and_insert(store: XpuVectorStore, variants: list[dict], batch_label:
     try:
         with conn.cursor() as cur:
             for i, v in enumerate(variants):
-                # Compose embedding text the same way the rest of the codebase does.
-                advice_text = (
-                    " ".join(v["advice_nl"]) if isinstance(v["advice_nl"], list)
-                    else str(v["advice_nl"])
-                )
-                signals = v.get("signals", {}) or {}
-                keywords = " ".join(signals.get("keywords", []))
-                triggers = " ".join(signals.get("situation_triggers", []))
-                embed_text = f"{advice_text} {keywords} {triggers}".strip()
+                embed_text = embedding_text(v)
 
                 try:
                     embedding = text_to_embedding(embed_text)
